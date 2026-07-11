@@ -14,6 +14,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:socket_io_client/socket_io_client.dart' as io;
 
 import 'firebase_options.dart';
 
@@ -192,6 +193,21 @@ void onTrackingServiceStart(ServiceInstance service) async {
     debugPrint("Firebase init in background isolate failed: $e");
   }
 
+  io.Socket? socket;
+  try {
+    socket = io.io(
+      'https://vel-backend-5l0o.onrender.com',
+      io.OptionBuilder()
+          .setTransports(['websocket'])
+          .disableAutoConnect()
+          .build(),
+    );
+    socket.connect();
+    socket.onConnect((_) => debugPrint('Driver BG tracker connected to WS server'));
+  } catch (e) {
+    debugPrint("Failed to initialize Socket.io client in BG isolate: $e");
+  }
+
   bool isFetching = false;
   Timer.periodic(const Duration(seconds: 10), (timer) async {
     if (isFetching) return;
@@ -230,40 +246,15 @@ void onTrackingServiceStart(ServiceInstance service) async {
 
       final driverName = prefs.getString('driverName');
       if (driverName != null) {
-        await FirebaseFirestore.instance
-            .collection('driver_locations')
-            .doc(driverName)
-            .set({
-              'driverName': driverName,
-              'latitude': position.latitude,
-              'longitude': position.longitude,
-              'updatedAt': FieldValue.serverTimestamp(),
-            });
-
-        final lastLatStr = prefs.getString('lastHistLat');
-        final lastLngStr = prefs.getString('lastHistLng');
-        bool shouldSaveHistory = true;
-        
-        if (lastLatStr != null && lastLngStr != null) {
-          final lastLat = double.tryParse(lastLatStr);
-          final lastLng = double.tryParse(lastLngStr);
-          if (lastLat != null && lastLng != null) {
-            final distance = Geolocator.distanceBetween(lastLat, lastLng, position.latitude, position.longitude);
-            if (distance < 50) {
-              shouldSaveHistory = false;
-            }
+        if (socket != null) {
+          if (!socket.connected) {
+            socket.connect();
           }
-        }
-        
-        if (shouldSaveHistory) {
-          await FirebaseFirestore.instance.collection('driver_location_history').add({
+          socket.emit('driver_location_update', {
             'driverName': driverName,
             'latitude': position.latitude,
             'longitude': position.longitude,
-            'timestamp': FieldValue.serverTimestamp(),
           });
-          await prefs.setString('lastHistLat', position.latitude.toString());
-          await prefs.setString('lastHistLng', position.longitude.toString());
         }
       }
     } catch (e) {
