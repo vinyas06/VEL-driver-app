@@ -9,7 +9,7 @@ void main() {
       MaterialApp(home: IntroScreen(onFinished: () {})),
     );
 
-    expect(find.text('Live trip control'), findsOneWidget);
+    expect(find.text('Live Trip Control'), findsOneWidget);
     expect(find.text('Next'), findsOneWidget);
   });
 }

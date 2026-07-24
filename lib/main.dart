@@ -11,12 +11,14 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_storage/firebase_storage.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:socket_io_client/socket_io_client.dart' as io;
 
 import 'firebase_options.dart';
+import 'services/driver_api_client.dart';
 
 const String ownerAccountDeduction = 'owner_account';
 const String driverCommissionDeduction = 'driver_commission';
@@ -29,6 +31,15 @@ bool isDriverCommissionDeduction(dynamic source) {
 bool isOwnerAccountDeduction(dynamic source) {
   final value = source?.toString() ?? '';
   return value == ownerAccountDeduction || value == 'admin_account';
+}
+
+int parseSalaryPayoutDay(dynamic value) {
+  final parsed = int.tryParse(value?.toString() ?? '') ?? 10;
+  return parsed.clamp(1, 31);
+}
+
+double parseMoney(dynamic value) {
+  return double.tryParse(value?.toString() ?? '') ?? 0.0;
 }
 
 Future<void> main() async {
@@ -313,6 +324,7 @@ class _AppGateState extends State<AppGate> {
 
   Future<void> _loadSavedState() async {
     final prefs = await SharedPreferences.getInstance();
+    final hasApiSession = await DriverApiClient.instance.hasSession;
     final driverName = prefs.getString('driverName');
     final driverPhone = prefs.getString('driverPhone');
     final vehicleNumber = prefs.getString('vehicleNumber');
@@ -320,7 +332,7 @@ class _AppGateState extends State<AppGate> {
 
     setState(() {
       _seenIntro = prefs.getBool('seenIntro') ?? false;
-      if (driverName != null && driverPhone != null) {
+      if (hasApiSession && driverName != null && driverPhone != null) {
         _driver = {
           'id': driverId ?? '',
           'name': driverName,
@@ -360,6 +372,7 @@ class _AppGateState extends State<AppGate> {
   }
 
   Future<void> _logout() async {
+    await DriverApiClient.instance.logout();
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('driverName');
     await prefs.remove('driverPhone');
@@ -478,7 +491,7 @@ class _IntroScreenState extends State<IntroScreen> {
                           width: 140,
                           height: 140,
                           decoration: BoxDecoration(
-                            color: slide.color.withOpacity(0.1),
+                            color: slide.color.withValues(alpha: 0.1),
                             shape: BoxShape.circle,
                           ),
                           child: Icon(slide.icon, size: 64, color: slide.color),
@@ -613,30 +626,13 @@ class _LoginScreenState extends State<LoginScreen> {
       final safeLoginId = _loginIdController.text.trim();
       final password = _passwordController.text.trim();
 
-      // Query drivers collection in Firestore
-      final driversQuery = await FirebaseFirestore.instance
-          .collection('drivers')
-          .get();
-
-      final matchingDriverDoc = driversQuery.docs.firstWhere((doc) {
-        final data = doc.data();
-        final loginIdMatches =
-            (data['driverLoginId'] ?? data['phone'] ?? '').toString().trim() ==
-            safeLoginId;
-        final pwdMatches =
-            (data['password'] ?? '').toString().trim() == password;
-        return loginIdMatches && pwdMatches;
-      }, orElse: () => throw Exception('Invalid User ID or Password.'));
-
-      final driverData = matchingDriverDoc.data();
-      if (driverData['status'] == 'inactive') {
-        throw Exception(
-          'Your driver account is inactive. Please contact the admin.',
-        );
-      }
+      final driverData = await DriverApiClient.instance.login(
+        safeLoginId,
+        password,
+      );
 
       widget.onLogin({
-        'id': matchingDriverDoc.id,
+        'id': driverData['driverId'] ?? '',
         'name': driverData['name'] ?? '',
         'phone': driverData['phone'] ?? '',
         'vehicle': driverData['vehicle'] ?? '',
@@ -901,6 +897,20 @@ class FirestoreData {
         });
   }
 
+  static Stream<Map<String, dynamic>> getSystemSettingsStream() {
+    return FirebaseFirestore.instance
+        .collection('settings')
+        .doc('company_profile')
+        .snapshots()
+        .map((snap) {
+          final data = snap.data() ?? {};
+          return {
+            'driverBookingEnabled': data['driverBookingEnabled'] != false,
+            'salaryPayoutDay': parseSalaryPayoutDay(data['salaryPayoutDay']),
+          };
+        });
+  }
+
   static Map<String, double> calculateWallet(
     List<Map<String, dynamic>> transactions,
     List<Map<String, dynamic>> submissions,
@@ -926,10 +936,10 @@ class FirestoreData {
 
     for (var sub in submissions) {
       final amount = double.tryParse(sub['amount']?.toString() ?? '') ?? 0.0;
-      final status = sub['status'] ?? '';
+      final status = (sub['status'] ?? '').toString().toLowerCase();
 
       if (!isDriverCommissionDeduction(sub['deductionSource']) &&
-          (status == 'Pending Approval' || status == 'Pending')) {
+          (status == 'pending approval' || status == 'pending')) {
         pendingSpent += amount;
       }
     }
@@ -961,11 +971,16 @@ class _DriverShellState extends State<DriverShell> {
   List<Map<String, dynamic>> _transactions = [];
   List<Map<String, dynamic>> _submissions = [];
   Map<String, dynamic>? _profile;
+  Map<String, dynamic> _systemSettings = {
+    'driverBookingEnabled': true,
+    'salaryPayoutDay': 10,
+  };
 
   StreamSubscription? _bookingsSub;
   StreamSubscription? _txSub;
   StreamSubscription? _subSub;
   StreamSubscription? _profileSub;
+  StreamSubscription? _settingsSub;
 
   @override
   void initState() {
@@ -1000,6 +1015,10 @@ class _DriverShellState extends State<DriverShell> {
       }
     });
 
+    _settingsSub = FirestoreData.getSystemSettingsStream().listen((data) {
+      if (mounted) setState(() => _systemSettings = data);
+    });
+
     _clearStaleTrackingState();
   }
 
@@ -1013,6 +1032,7 @@ class _DriverShellState extends State<DriverShell> {
     _txSub?.cancel();
     _subSub?.cancel();
     _profileSub?.cancel();
+    _settingsSub?.cancel();
     super.dispose();
   }
 
@@ -1036,6 +1056,7 @@ class _DriverShellState extends State<DriverShell> {
         bookings: _bookings,
         activeTrip: _activeTrip,
         wallet: wallet,
+        systemSettings: _systemSettings,
         onTabSelect: (idx) => setState(() => _selectedIndex = idx),
       ),
       ExpensesScreen(
@@ -1047,10 +1068,12 @@ class _DriverShellState extends State<DriverShell> {
       // Custom FAB handles TRIP Details Screen
       TripDetailsScreen(trip: _activeTrip, embedded: true),
       EarningsScreen(
+        driverId: widget.driver['id']?.toString() ?? '',
         bookings: _bookings,
         transactions: _transactions,
         submissions: _submissions,
         profile: _profile,
+        systemSettings: _systemSettings,
       ),
       ProfileScreen(driver: widget.driver, onLogout: widget.onLogout),
     ];
@@ -1062,11 +1085,11 @@ class _DriverShellState extends State<DriverShell> {
         decoration: BoxDecoration(
           color: Colors.white,
           border: Border(
-            top: BorderSide(color: Colors.grey.withOpacity(0.2), width: 1),
+            top: BorderSide(color: Colors.grey.withValues(alpha: 0.2), width: 1),
           ),
           boxShadow: [
             BoxShadow(
-              color: Colors.black.withOpacity(0.04),
+              color: Colors.black.withValues(alpha: 0.04),
               blurRadius: 10,
               offset: const Offset(0, -2),
             ),
@@ -1191,6 +1214,7 @@ class DashboardScreen extends StatefulWidget {
     required this.bookings,
     required this.activeTrip,
     required this.wallet,
+    required this.systemSettings,
     required this.onTabSelect,
   });
 
@@ -1198,6 +1222,7 @@ class DashboardScreen extends StatefulWidget {
   final List<Map<String, dynamic>> bookings;
   final Map<String, dynamic>? activeTrip;
   final Map<String, double> wallet;
+  final Map<String, dynamic> systemSettings;
   final ValueChanged<int> onTabSelect;
 
   @override
@@ -1289,6 +1314,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
     final given = widget.wallet['given'] ?? 0.0;
     final approved = widget.wallet['approved'] ?? 0.0;
     final pending = widget.wallet['pending'] ?? 0.0;
+    final driverBookingEnabled =
+        widget.systemSettings['driverBookingEnabled'] != false;
 
     return Scaffold(
       body: SingleChildScrollView(
@@ -1378,7 +1405,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                               vertical: 5,
                             ),
                             decoration: BoxDecoration(
-                              color: Colors.white.withOpacity(0.15),
+                              color: Colors.white.withValues(alpha: 0.15),
                               borderRadius: BorderRadius.circular(20),
                               border: Border.all(color: Colors.white30),
                             ),
@@ -1449,7 +1476,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                           borderRadius: BorderRadius.circular(16),
                           boxShadow: [
                             BoxShadow(
-                              color: Colors.black.withOpacity(0.04),
+                              color: Colors.black.withValues(alpha: 0.04),
                               blurRadius: 16,
                               offset: const Offset(0, 4),
                             ),
@@ -1662,7 +1689,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       borderRadius: BorderRadius.circular(16),
                       boxShadow: [
                         BoxShadow(
-                          color: const Color(0xFF0056D2).withOpacity(0.2),
+                          color: const Color(0xFF0056D2).withValues(alpha: 0.2),
                           blurRadius: 16,
                           offset: const Offset(0, 6),
                         ),
@@ -1745,6 +1772,24 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     mainAxisSpacing: 12,
                     childAspectRatio: 0.85,
                     children: [
+                      if (driverBookingEnabled)
+                        _buildQuickActionButton(
+                          context,
+                          Icons.add_road_outlined,
+                          'New Booking',
+                          Colors.green,
+                          () {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (context) => DriverCreateBookingScreen(
+                                  driver: widget.driver,
+                                  bookingEnabled: driverBookingEnabled,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
                       _buildQuickActionButton(
                         context,
                         Icons.sync_alt,
@@ -1933,7 +1978,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                         Switch(
                           value: _tracking,
                           onChanged: (_) => _toggleTracking(),
-                          activeColor: const Color(0xFF0056D2),
+                          activeThumbColor: const Color(0xFF0056D2),
                         ),
                       ],
                     ),
@@ -1984,9 +2029,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
             width: 54,
             height: 54,
             decoration: BoxDecoration(
-              color: color.withOpacity(0.08),
+              color: color.withValues(alpha: 0.08),
               borderRadius: BorderRadius.circular(16),
-              border: Border.all(color: color.withOpacity(0.15)),
+              border: Border.all(color: color.withValues(alpha: 0.15)),
             ),
             child: Icon(icon, color: color, size: 24),
           ),
@@ -2080,7 +2125,7 @@ class TripDetailsScreen extends StatelessWidget {
               borderRadius: BorderRadius.circular(16),
               boxShadow: [
                 BoxShadow(
-                  color: Colors.black.withOpacity(0.02),
+                  color: Colors.black.withValues(alpha: 0.02),
                   blurRadius: 10,
                 ),
               ],
@@ -2175,7 +2220,7 @@ class TripDetailsScreen extends StatelessWidget {
               borderRadius: BorderRadius.circular(16),
               boxShadow: [
                 BoxShadow(
-                  color: Colors.black.withOpacity(0.02),
+                  color: Colors.black.withValues(alpha: 0.02),
                   blurRadius: 10,
                 ),
               ],
@@ -2221,7 +2266,7 @@ class TripDetailsScreen extends StatelessWidget {
               borderRadius: BorderRadius.circular(16),
               boxShadow: [
                 BoxShadow(
-                  color: Colors.black.withOpacity(0.02),
+                  color: Colors.black.withValues(alpha: 0.02),
                   blurRadius: 10,
                 ),
               ],
@@ -2886,7 +2931,7 @@ class _UpdateStatusScreenState extends State<UpdateStatusScreen> {
                   });
 
                   if (mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
+                    ScaffoldMessenger.of(this.context).showSnackBar(
                       const SnackBar(
                         content: Text(
                           'Breakdown/Delay logged to active trip! Help dispatched. 🛠️',
@@ -2898,7 +2943,7 @@ class _UpdateStatusScreenState extends State<UpdateStatusScreen> {
                 } catch (e) {
                   if (mounted) {
                     ScaffoldMessenger.of(
-                      context,
+                      this.context,
                     ).showSnackBar(SnackBar(content: Text('Error: $e')));
                   }
                 } finally {
@@ -3080,7 +3125,7 @@ class _UpdateStatusScreenState extends State<UpdateStatusScreen> {
                                 ),
                                 const SizedBox(height: 12),
                                 DropdownButtonFormField<String>(
-                                  value: _paymentMode,
+                                  initialValue: _paymentMode,
                                   items: const [
                                     DropdownMenuItem(
                                       value: 'Cash',
@@ -3167,6 +3212,7 @@ class _AddExpenseScreenState extends State<AddExpenseScreen> {
   XFile? _receiptPhoto;
   final ImagePicker _picker = ImagePicker();
   bool _submitting = false;
+  late final String _submissionId;
 
   final List<String> _expenseCategories = [
     'Petrol',
@@ -3182,6 +3228,13 @@ class _AddExpenseScreenState extends State<AddExpenseScreen> {
     'Parking',
     'Other',
   ];
+
+  @override
+  void initState() {
+    super.initState();
+    _submissionId =
+        'EXP-${widget.trip['id'] ?? widget.trip['trackingId']}-${DateTime.now().microsecondsSinceEpoch}';
+  }
 
   @override
   void dispose() {
@@ -3231,7 +3284,8 @@ class _AddExpenseScreenState extends State<AddExpenseScreen> {
 
   Future<void> _submitExpense() async {
     final amtStr = _amountController.text.trim();
-    if (amtStr.isEmpty || double.tryParse(amtStr) == null) {
+    final parsedAmount = double.tryParse(amtStr);
+    if (parsedAmount == null || parsedAmount <= 0) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Please enter a valid expense amount.')),
       );
@@ -3241,15 +3295,25 @@ class _AddExpenseScreenState extends State<AddExpenseScreen> {
     setState(() => _submitting = true);
 
     try {
-      // Simulate file upload (generate a dummy storage URL)
-      final mockAttachmentUrl = _receiptPhoto != null
-          ? "https://firebasestorage.googleapis.com/v0/b/veerashiava-express-logistics.appspot.com/o/mock-receipts%2Freceipt_${DateTime.now().millisecondsSinceEpoch}.jpg?alt=media"
-          : "";
+      final submissionId = _submissionId;
+      var attachmentUrl = '';
+      if (_receiptPhoto != null) {
+        final storageRef = FirebaseStorage.instance
+            .ref()
+            .child('driver-receipts')
+            .child(widget.trip['driver']?.toString() ?? 'unknown')
+            .child('$submissionId.jpg');
+        await storageRef.putFile(
+          File(_receiptPhoto!.path),
+          SettableMetadata(contentType: 'image/jpeg'),
+        );
+        attachmentUrl = await storageRef.getDownloadURL();
+      }
 
       final payload = {
         'date': DateTime.now().toIso8601String().split('T')[0],
         'category': _expenseType,
-        'amount': double.parse(amtStr),
+        'amount': parsedAmount,
         'vehicleNumber': widget.trip['vehicle'] ?? '',
         'trackingId': widget.trip['trackingId'] ?? '',
         'bookingId': widget.trip['id'],
@@ -3257,27 +3321,32 @@ class _AddExpenseScreenState extends State<AddExpenseScreen> {
         'notes': _descController.text.trim(),
         'deductionSource': _deductFrom,
         'createdAt': DateTime.now().toIso8601String(),
-        'status': 'Pending Approval',
-        'attachments': mockAttachmentUrl.isNotEmpty ? [mockAttachmentUrl] : [],
+        'status': 'pending',
+        'clientSubmissionId': submissionId,
+        'attachments': attachmentUrl.isNotEmpty ? [attachmentUrl] : [],
       };
 
-      // Write to Firestore driver_submissions collection
-      final docRef = await FirebaseFirestore.instance
+      final firestore = FirebaseFirestore.instance;
+      final submissionRef = firestore
           .collection('driver_submissions')
-          .add(payload);
-
-      // Log ERP activity
-      await FirebaseFirestore.instance.collection('activity_logs').add({
+          .doc(submissionId);
+      final activityRef = firestore
+          .collection('activity_logs')
+          .doc('${submissionId}_submitted');
+      final batch = firestore.batch();
+      batch.set(submissionRef, payload);
+      batch.set(activityRef, {
         'action': 'driver_expense_submitted',
         'module': 'driver_expenses',
         'summary':
             '${widget.trip['driver']} submitted $_expenseType expense of Rs ${double.parse(amtStr).toStringAsFixed(0)}',
-        'targetId': docRef.id,
+        'targetId': submissionId,
         'targetType': 'driver_submission',
         'createdAt': DateTime.now().toIso8601String(),
         'actorName': widget.trip['driver'] ?? 'System',
         'actorRole': 'driver',
       });
+      await batch.commit();
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -3826,7 +3895,7 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
             boxShadow: isSelected
                 ? [
                     BoxShadow(
-                      color: Colors.black.withOpacity(0.08),
+                      color: Colors.black.withValues(alpha: 0.08),
                       blurRadius: 4,
                       offset: const Offset(0, 2),
                     ),
@@ -3855,25 +3924,202 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
 class EarningsScreen extends StatefulWidget {
   const EarningsScreen({
     super.key,
+    required this.driverId,
     required this.bookings,
     required this.transactions,
     required this.submissions,
     required this.profile,
+    required this.systemSettings,
   });
 
+  final String driverId;
   final List<Map<String, dynamic>> bookings;
   final List<Map<String, dynamic>> transactions;
   final List<Map<String, dynamic>> submissions;
   final Map<String, dynamic>? profile;
+  final Map<String, dynamic> systemSettings;
 
   @override
   State<EarningsScreen> createState() => _EarningsScreenState();
 }
 
 class _EarningsScreenState extends State<EarningsScreen> {
-  String _selectedMonth = '2026-05';
+  String _selectedMonth = DateTime.now().toIso8601String().substring(0, 7);
+  Map<String, dynamic>? _financeSummary;
+  bool _financeLoading = false;
+  String? _financeError;
 
-  final List<String> _months = ['2026-06', '2026-05', '2026-04'];
+  @override
+  void initState() {
+    super.initState();
+    _loadFinanceSummary();
+  }
+
+  String _monthEnd(String month) {
+    final parts = month.split('-');
+    final end = DateTime(int.parse(parts[0]), int.parse(parts[1]) + 1, 0);
+    return end.toIso8601String().substring(0, 10);
+  }
+
+  Future<void> _loadFinanceSummary() async {
+    if (widget.driverId.isEmpty) return;
+    setState(() {
+      _financeLoading = true;
+      _financeError = null;
+    });
+    try {
+      final response = await DriverApiClient.instance.getJson(
+        '/api/finance/drivers/${widget.driverId}/summary',
+        query: {
+          'from': '$_selectedMonth-01',
+          'to': _monthEnd(_selectedMonth),
+        },
+      );
+      if (!mounted) return;
+      setState(() {
+        _financeSummary = Map<String, dynamic>.from(response as Map);
+        _financeLoading = false;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _financeError = error.toString();
+        _financeLoading = false;
+      });
+    }
+  }
+
+  Future<void> _submitFinanceRequest(String kind) async {
+    final amount = TextEditingController();
+    final reference = TextEditingController();
+    final remarks = TextEditingController();
+    final formKey = GlobalKey<FormState>();
+    final result = await showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(
+          kind == 'advance' ? 'Request an advance' : 'Submit cash deposit',
+        ),
+        content: Form(
+          key: formKey,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextFormField(
+                  controller: amount,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  decoration: const InputDecoration(
+                    labelText: 'Amount',
+                    prefixText: '₹ ',
+                    border: OutlineInputBorder(),
+                  ),
+                  validator: (value) {
+                    final parsed = double.tryParse(value ?? '');
+                    return parsed == null || parsed <= 0
+                        ? 'Enter an amount greater than zero.'
+                        : null;
+                  },
+                ),
+                const SizedBox(height: 12),
+                TextFormField(
+                  controller: reference,
+                  decoration: const InputDecoration(
+                    labelText: 'Reference number',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextFormField(
+                  controller: remarks,
+                  minLines: 2,
+                  maxLines: 4,
+                  decoration: const InputDecoration(
+                    labelText: 'Remarks',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () {
+              if (formKey.currentState!.validate()) {
+                Navigator.pop(dialogContext, {
+                  'amount': double.parse(amount.text),
+                  'paymentMode': 'Cash',
+                  'referenceNumber': reference.text.trim(),
+                  'remarks': remarks.text.trim(),
+                  if (kind == 'advance') 'recoveryMode': 'one_time',
+                });
+              }
+            },
+            child: const Text('Submit for approval'),
+          ),
+        ],
+      ),
+    );
+    amount.dispose();
+    reference.dispose();
+    remarks.dispose();
+    if (result == null || !mounted) return;
+
+    setState(() => _financeLoading = true);
+    try {
+      await DriverApiClient.instance.postJson(
+        kind == 'advance'
+            ? '/api/finance/advances'
+            : '/api/finance/cash-deposits',
+        result,
+        idempotencyKey:
+            'driver-$kind-${DateTime.now().microsecondsSinceEpoch}-${widget.driverId.hashCode.abs()}',
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Request submitted for admin approval.')),
+      );
+      await _loadFinanceSummary();
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _financeLoading = false);
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(error.toString())));
+    }
+  }
+
+  String _recordMonth(Map<String, dynamic> record) {
+    final raw = record['loadingDate']?.toString() ??
+        record['date']?.toString() ??
+        record['createdAt']?.toString() ??
+        '';
+    return raw.length >= 7 ? raw.substring(0, 7) : '';
+  }
+
+  List<String> _availableMonths() {
+    final months = <String>{DateTime.now().toIso8601String().substring(0, 7)};
+    for (final record in [
+      ...widget.bookings,
+      ...widget.transactions,
+      ...widget.submissions,
+    ]) {
+      final month = _recordMonth(record);
+      if (month.isNotEmpty) months.add(month);
+    }
+    final sorted = months.toList()..sort((a, b) => b.compareTo(a));
+    if (!sorted.contains(_selectedMonth)) {
+      _selectedMonth = sorted.first;
+    }
+    return sorted;
+  }
 
   String _formatCurrency(double val) {
     return '₹${val.toStringAsFixed(0).replaceAllMapped(RegExp(r'(\d{1,3})(?=(\d{3})+(?!\d))'), (Match m) => '${m[1]},')}';
@@ -3908,14 +4154,14 @@ class _EarningsScreenState extends State<EarningsScreen> {
       return total + (double.tryParse(sub['amount']?.toString() ?? '') ?? 0.0);
     });
 
-    final double totalDeductions = approvedDeductions + pendingDeductions;
+    var totalDeductions = approvedDeductions + pendingDeductions;
 
     // 3. Compute earnings parameters
     final salaryType = widget.profile?['salaryType'] ?? 'fixed';
-    final double fixedSalary = salaryType == 'commission'
+    var fixedSalary = salaryType == 'commission'
         ? 0.0
         : (double.tryParse(widget.profile?['salary']?.toString() ?? '') ?? 0.0);
-    final double commissionRate = salaryType == 'fixed'
+    var commissionRate = salaryType == 'fixed'
         ? 0.0
         : (double.tryParse(
                 widget.profile?['commissionRate']?.toString() ?? '',
@@ -3927,9 +4173,21 @@ class _EarningsScreenState extends State<EarningsScreen> {
           (double.tryParse(trip['freight']?.toString() ?? '') ?? 0.0);
     });
 
-    final double commissionEarned = totalFreightAmount * (commissionRate / 100);
-    final double grossEarnings = fixedSalary + commissionEarned;
-    final double netPayable = grossEarnings - totalDeductions;
+    var commissionEarned = totalFreightAmount * (commissionRate / 100);
+    var grossEarnings = fixedSalary + commissionEarned;
+    var netPayable = grossEarnings - totalDeductions;
+    final salaryBreakdown = _financeSummary?['salaryBreakdown'];
+    if (_financeSummary != null) {
+      final breakdown = salaryBreakdown is Map ? salaryBreakdown : const {};
+      fixedSalary = parseMoney(breakdown['fixedSalary']);
+      commissionEarned = parseMoney(breakdown['commissionEarned']);
+      grossEarnings = parseMoney(_financeSummary!['grossEarnings']);
+      totalDeductions =
+          parseMoney(_financeSummary!['deductions']) +
+          parseMoney(_financeSummary!['penalties']) +
+          parseMoney(_financeSummary!['advanceRecovery']);
+      netPayable = parseMoney(_financeSummary!['finalBalance']);
+    }
 
     return Scaffold(
       appBar: AppBar(
@@ -3948,10 +4206,14 @@ class _EarningsScreenState extends State<EarningsScreen> {
             // Month Picker Dropdown
             DropdownButtonFormField<String>(
               initialValue: _selectedMonth,
-              items: _months
+              items: _availableMonths()
                   .map((m) => DropdownMenuItem(value: m, child: Text(m)))
                   .toList(),
-              onChanged: (val) => setState(() => _selectedMonth = val!),
+              onChanged: (val) {
+                if (val == null) return;
+                setState(() => _selectedMonth = val);
+                _loadFinanceSummary();
+              },
               decoration: InputDecoration(
                 labelText: 'Select Month',
                 border: OutlineInputBorder(
@@ -3961,6 +4223,24 @@ class _EarningsScreenState extends State<EarningsScreen> {
                 filled: true,
               ),
             ),
+            if (_financeLoading) ...[
+              const SizedBox(height: 8),
+              const LinearProgressIndicator(),
+            ],
+            if (_financeError != null) ...[
+              const SizedBox(height: 8),
+              MaterialBanner(
+                content: Text(
+                  'Could not refresh the secure settlement summary: $_financeError',
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: _loadFinanceSummary,
+                    child: const Text('Retry'),
+                  ),
+                ],
+              ),
+            ],
             const SizedBox(height: 20),
 
             // Pay Plan Strip
@@ -4031,6 +4311,74 @@ class _EarningsScreenState extends State<EarningsScreen> {
               ],
             ),
             const SizedBox(height: 20),
+
+            if (_financeSummary != null) ...[
+              Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFEFF6FF),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: const Color(0xFFBFDBFE)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Cash & advance reconciliation',
+                      style: TextStyle(fontWeight: FontWeight.w900),
+                    ),
+                    const SizedBox(height: 10),
+                    _financeLine(
+                      'Cash collected',
+                      parseMoney(_financeSummary!['cashCollected']),
+                    ),
+                    _financeLine(
+                      'Cash deposited',
+                      parseMoney(_financeSummary!['cashDeposited']),
+                    ),
+                    _financeLine(
+                      'Pending cash',
+                      parseMoney(_financeSummary!['pendingCash']),
+                    ),
+                    _financeLine(
+                      'Advance outstanding',
+                      parseMoney(_financeSummary!['advanceRemaining']),
+                    ),
+                    _financeLine(
+                      'Bonuses & incentives',
+                      parseMoney(_financeSummary!['bonuses']) +
+                          parseMoney(_financeSummary!['incentives']),
+                    ),
+                    _financeLine(
+                      'Settlements completed',
+                      parseMoney(_financeSummary!['settlementPaid']),
+                    ),
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        OutlinedButton.icon(
+                          onPressed: _financeLoading
+                              ? null
+                              : () => _submitFinanceRequest('advance'),
+                          icon: const Icon(Icons.request_quote_outlined),
+                          label: const Text('Request advance'),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: _financeLoading
+                              ? null
+                              : () => _submitFinanceRequest('deposit'),
+                          icon: const Icon(Icons.account_balance_outlined),
+                          label: const Text('Submit cash deposit'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 20),
+            ],
 
             // Trips lists
             Row(
@@ -4214,6 +4562,22 @@ class _EarningsScreenState extends State<EarningsScreen> {
       ),
     );
   }
+
+  Widget _financeLine(String label, double amount) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Text(label, style: const TextStyle(color: Color(0xFF475569))),
+          Text(
+            _formatCurrency(amount),
+            style: const TextStyle(fontWeight: FontWeight.bold),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 // -------------------------------------------------------------
@@ -4297,7 +4661,7 @@ class MyTripsScreen extends StatelessWidget {
               borderRadius: BorderRadius.circular(16),
               border: Border.all(color: const Color(0xFFE2E8F0)),
               boxShadow: [
-                BoxShadow(color: Colors.black.withOpacity(0.01), blurRadius: 8),
+                BoxShadow(color: Colors.black.withValues(alpha: 0.01), blurRadius: 8),
               ],
             ),
             child: Column(
@@ -4354,6 +4718,508 @@ class MyTripsScreen extends StatelessWidget {
             ),
           ),
         );
+      },
+    );
+  }
+}
+
+// -------------------------------------------------------------
+// 8. DRIVER CREATE BOOKING SCREEN
+// -------------------------------------------------------------
+class DriverCreateBookingScreen extends StatefulWidget {
+  const DriverCreateBookingScreen({
+    super.key,
+    required this.driver,
+    required this.bookingEnabled,
+  });
+
+  final Map<String, dynamic> driver;
+  final bool bookingEnabled;
+
+  @override
+  State<DriverCreateBookingScreen> createState() =>
+      _DriverCreateBookingScreenState();
+}
+
+class _DriverCreateBookingScreenState extends State<DriverCreateBookingScreen> {
+  final _formKey = GlobalKey<FormState>();
+  final _trackingIdController = TextEditingController();
+  final _lrNumberController = TextEditingController();
+  final _fromController = TextEditingController();
+  final _toController = TextEditingController();
+  final _distanceController = TextEditingController();
+  final _loadingDateController = TextEditingController();
+  final _materialController = TextEditingController();
+  final _weightController = TextEditingController();
+  final _freightController = TextEditingController();
+  final _pickupPhoneController = TextEditingController();
+  final _deliveryPhoneController = TextEditingController();
+
+  List<String> _parties = [];
+  List<String> _vehicles = [];
+  String? _selectedParty;
+  String? _selectedVehicle;
+  String _paymentMode = 'To Pay';
+  bool _loading = true;
+  bool _saving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _trackingIdController.text =
+        (100000 + Random().nextInt(900000)).toString();
+    _loadingDateController.text = DateTime.now().toIso8601String().substring(
+      0,
+      10,
+    );
+    _loadFormData();
+  }
+
+  Future<void> _loadFormData() async {
+    try {
+      final settings = await FirebaseFirestore.instance
+          .collection('settings')
+          .doc('company_profile')
+          .get();
+      final bookingEnabled =
+          (settings.data() ?? {})['driverBookingEnabled'] != false;
+      if (!bookingEnabled) {
+        if (mounted) {
+          setState(() => _loading = false);
+        }
+        return;
+      }
+
+      final pSnap = await FirebaseFirestore.instance.collection('parties').get();
+      final vSnap = await FirebaseFirestore.instance.collection('vehicles').get();
+      final bSnap = await FirebaseFirestore.instance.collection('bookings').get();
+
+      final lrNumbers = bSnap.docs
+          .map((d) => d.data()['lrNumber']?.toString().trim() ?? '')
+          .where((lr) => RegExp(r'^\d+$').hasMatch(lr))
+          .toList();
+      var nextLr = 1;
+      var width = 3;
+      for (final lr in lrNumbers) {
+        final value = int.tryParse(lr) ?? 0;
+        if (value >= nextLr) {
+          nextLr = value + 1;
+          width = lr.length;
+        }
+      }
+
+      if (mounted) {
+        setState(() {
+          _parties = pSnap.docs
+              .map((d) => d.data()['name']?.toString() ?? '')
+              .where((name) => name.isNotEmpty)
+              .toList();
+          _vehicles = vSnap.docs
+              .map((d) => d.data()['number']?.toString() ?? '')
+              .where((number) => number.isNotEmpty)
+              .toList();
+          _selectedVehicle = widget.driver['vehicle']?.toString().isNotEmpty ==
+                  true
+              ? widget.driver['vehicle']?.toString()
+              : null;
+          if (_selectedVehicle != null && !_vehicles.contains(_selectedVehicle)) {
+            _vehicles = [_selectedVehicle!, ..._vehicles];
+          }
+          _lrNumberController.text = nextLr.toString().padLeft(width, '0');
+          _loading = false;
+        });
+      }
+    } catch (e) {
+      debugPrint('Driver booking form load error: $e');
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _saveBooking() async {
+    if (!widget.bookingEnabled) return;
+    if (!_formKey.currentState!.validate()) return;
+    if (_selectedParty == null || _selectedVehicle == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Please select party and vehicle.')),
+      );
+      return;
+    }
+
+    setState(() => _saving = true);
+    try {
+      final settings = await FirebaseFirestore.instance
+          .collection('settings')
+          .doc('company_profile')
+          .get();
+      if ((settings.data() ?? {})['driverBookingEnabled'] == false) {
+        throw Exception('Driver booking is disabled by admin.');
+      }
+
+      final timestamp = DateTime.now().toIso8601String();
+      final bookingRef =
+          await FirebaseFirestore.instance.collection('bookings').add({
+        'trackingId': _trackingIdController.text.trim(),
+        'lrNumber': _lrNumberController.text.trim(),
+        'party': _selectedParty,
+        'customer': _selectedParty,
+        'customerName': _selectedParty,
+        'vehicle': _selectedVehicle,
+        'vehicleNumber': _selectedVehicle,
+        'driver': widget.driver['name'] ?? '',
+        'driver2': 'None',
+        'from': _fromController.text.trim(),
+        'fromLocation': _fromController.text.trim(),
+        'to': _toController.text.trim(),
+        'toLocation': _toController.text.trim(),
+        'pickupPartyNo': _pickupPhoneController.text.trim(),
+        'deliveryPartyNo': _deliveryPhoneController.text.trim(),
+        'material': _materialController.text.trim(),
+        'weight': _weightController.text.trim(),
+        'loadingDate': _loadingDateController.text.trim(),
+        'billingDistance': _distanceController.text.trim(),
+        'freight': parseMoney(_freightController.text),
+        'advance': 0,
+        'commission': 0,
+        'paymentMode': _paymentMode,
+        'status': 'Pending',
+        'statusHistory': [],
+        'createdByDriver': true,
+        'createdByDriverName': widget.driver['name'] ?? '',
+        'createdAt': timestamp,
+        'updatedAt': timestamp,
+      });
+
+      await FirebaseFirestore.instance.collection('activity_logs').add({
+        'action': 'driver_booking_created',
+        'module': 'bookings',
+        'summary':
+            '${widget.driver['name'] ?? 'Driver'} created booking ${_trackingIdController.text.trim()}',
+        'targetId': bookingRef.id,
+        'targetType': 'booking',
+        'createdAt': timestamp,
+        'actorName': widget.driver['name'] ?? 'Driver',
+        'actorRole': 'driver',
+      });
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Booking created successfully.')),
+        );
+        Navigator.pop(context);
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not create booking: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  void dispose() {
+    _trackingIdController.dispose();
+    _lrNumberController.dispose();
+    _fromController.dispose();
+    _toController.dispose();
+    _distanceController.dispose();
+    _loadingDateController.dispose();
+    _materialController.dispose();
+    _weightController.dispose();
+    _freightController.dispose();
+    _pickupPhoneController.dispose();
+    _deliveryPhoneController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!widget.bookingEnabled) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('New Booking')),
+        body: const Center(
+          child: Padding(
+            padding: EdgeInsets.all(24.0),
+            child: Text(
+              'Driver booking is currently disabled by admin.',
+              textAlign: TextAlign.center,
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text(
+          'Create Booking',
+          style: TextStyle(fontWeight: FontWeight.w900),
+        ),
+        backgroundColor: Colors.white,
+        elevation: 0,
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : SafeArea(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.all(16.0),
+                child: Form(
+                  key: _formKey,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _buildTextField(
+                              controller: _trackingIdController,
+                              label: 'Tracking ID',
+                              icon: Icons.confirmation_number_outlined,
+                              readOnly: true,
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: _buildTextField(
+                              controller: _lrNumberController,
+                              label: 'LR Number',
+                              icon: Icons.numbers,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      _buildDropdown(
+                        label: 'Party',
+                        icon: Icons.business_outlined,
+                        value: _selectedParty,
+                        items: _parties,
+                        onChanged: (value) =>
+                            setState(() => _selectedParty = value),
+                      ),
+                      const SizedBox(height: 14),
+                      _buildDropdown(
+                        label: 'Vehicle',
+                        icon: Icons.local_shipping_outlined,
+                        value: _selectedVehicle,
+                        items: _vehicles,
+                        onChanged: (value) =>
+                            setState(() => _selectedVehicle = value),
+                      ),
+                      const SizedBox(height: 14),
+                      _buildTextField(
+                        controller: _fromController,
+                        label: 'From',
+                        icon: Icons.location_on_outlined,
+                        validator: (value) =>
+                            value == null || value.trim().isEmpty
+                                ? 'Required'
+                                : null,
+                      ),
+                      const SizedBox(height: 14),
+                      _buildTextField(
+                        controller: _toController,
+                        label: 'To',
+                        icon: Icons.flag_outlined,
+                        validator: (value) =>
+                            value == null || value.trim().isEmpty
+                                ? 'Required'
+                                : null,
+                      ),
+                      const SizedBox(height: 14),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _buildTextField(
+                              controller: _distanceController,
+                              label: 'Distance KM',
+                              icon: Icons.straighten,
+                              keyboardType: TextInputType.number,
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: _buildDateField(),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      _buildTextField(
+                        controller: _materialController,
+                        label: 'Material',
+                        icon: Icons.inventory_2_outlined,
+                      ),
+                      const SizedBox(height: 14),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _buildTextField(
+                              controller: _weightController,
+                              label: 'Weight',
+                              icon: Icons.monitor_weight_outlined,
+                              keyboardType: TextInputType.number,
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: _buildTextField(
+                              controller: _freightController,
+                              label: 'Freight Rs',
+                              icon: Icons.payments_outlined,
+                              keyboardType: TextInputType.number,
+                              validator: (value) =>
+                                  parseMoney(value) <= 0 ? 'Required' : null,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _buildTextField(
+                              controller: _pickupPhoneController,
+                              label: 'Pickup Phone',
+                              icon: Icons.call_outlined,
+                              keyboardType: TextInputType.phone,
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: _buildTextField(
+                              controller: _deliveryPhoneController,
+                              label: 'Delivery Phone',
+                              icon: Icons.phone_forwarded_outlined,
+                              keyboardType: TextInputType.phone,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      DropdownButtonFormField<String>(
+                        initialValue: _paymentMode,
+                        items: const [
+                          DropdownMenuItem(
+                            value: 'To Pay',
+                            child: Text('To Pay'),
+                          ),
+                          DropdownMenuItem(value: 'Paid', child: Text('Paid')),
+                        ],
+                        onChanged: (value) =>
+                            setState(() => _paymentMode = value ?? 'To Pay'),
+                        decoration: _inputDecoration(
+                          'Payment Mode',
+                          Icons.account_balance_wallet_outlined,
+                        ),
+                      ),
+                      const SizedBox(height: 24),
+                      SizedBox(
+                        width: double.infinity,
+                        height: 52,
+                        child: ElevatedButton.icon(
+                          onPressed: _saving ? null : _saveBooking,
+                          icon: _saving
+                              ? const SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: Colors.white,
+                                  ),
+                                )
+                              : const Icon(Icons.check_circle_outline),
+                          label: Text(
+                            _saving ? 'Saving Booking...' : 'Save Booking',
+                            style: const TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 16,
+                            ),
+                          ),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF0056D2),
+                            foregroundColor: Colors.white,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+    );
+  }
+
+  InputDecoration _inputDecoration(String label, IconData icon) {
+    return InputDecoration(
+      labelText: label,
+      prefixIcon: Icon(icon),
+      filled: true,
+      fillColor: Colors.white,
+      border: OutlineInputBorder(borderRadius: BorderRadius.circular(14)),
+    );
+  }
+
+  Widget _buildTextField({
+    required TextEditingController controller,
+    required String label,
+    required IconData icon,
+    TextInputType? keyboardType,
+    String? Function(String?)? validator,
+    bool readOnly = false,
+  }) {
+    return TextFormField(
+      controller: controller,
+      readOnly: readOnly,
+      keyboardType: keyboardType,
+      validator: validator,
+      decoration: _inputDecoration(label, icon),
+    );
+  }
+
+  Widget _buildDropdown({
+    required String label,
+    required IconData icon,
+    required String? value,
+    required List<String> items,
+    required ValueChanged<String?> onChanged,
+  }) {
+    return DropdownButtonFormField<String>(
+      initialValue: value,
+      items: items
+          .map((item) => DropdownMenuItem(value: item, child: Text(item)))
+          .toList(),
+      onChanged: onChanged,
+      validator: (value) => value == null || value.isEmpty ? 'Required' : null,
+      decoration: _inputDecoration(label, icon),
+      isExpanded: true,
+    );
+  }
+
+  Widget _buildDateField() {
+    return TextFormField(
+      controller: _loadingDateController,
+      readOnly: true,
+      decoration: _inputDecoration('Loading Date', Icons.calendar_today),
+      onTap: () async {
+        final picked = await showDatePicker(
+          context: context,
+          initialDate: DateTime.now(),
+          firstDate: DateTime(2020),
+          lastDate: DateTime(2101),
+        );
+        if (picked != null) {
+          setState(() {
+            _loadingDateController.text = picked.toIso8601String().substring(
+              0,
+              10,
+            );
+          });
+        }
       },
     );
   }
@@ -4423,7 +5289,7 @@ class TripTrackingScreen extends StatelessWidget {
                       borderRadius: BorderRadius.circular(16),
                       boxShadow: [
                         BoxShadow(
-                          color: Colors.black.withOpacity(0.12),
+                          color: Colors.black.withValues(alpha: 0.12),
                           blurRadius: 20,
                           offset: const Offset(0, 4),
                         ),
@@ -4554,7 +5420,7 @@ class RouteMapPainter extends CustomPainter {
 
     // Stylized land roads/rivers
     final roadPaint = Paint()
-      ..color = Colors.white.withOpacity(0.6)
+      ..color = Colors.white.withValues(alpha: 0.6)
       ..strokeWidth = 3.0
       ..style = PaintingStyle.stroke;
 
@@ -5158,7 +6024,7 @@ Widget _buildSOSListTile(
 ) {
   return ListTile(
     leading: CircleAvatar(
-      backgroundColor: Colors.red.withOpacity(0.1),
+      backgroundColor: Colors.red.withValues(alpha: 0.1),
       child: Icon(icon, color: Colors.red),
     ),
     title: Text(
@@ -5232,7 +6098,7 @@ void showServiceRequestSheet(BuildContext context, Map<String, dynamic> trip) {
                 const SizedBox(height: 16),
 
                 DropdownButtonFormField<String>(
-                  value: issueType,
+                  initialValue: issueType,
                   items: const [
                     DropdownMenuItem(
                       value: 'Mechanical',
@@ -5304,8 +6170,9 @@ void showServiceRequestSheet(BuildContext context, Map<String, dynamic> trip) {
                                     source: ImageSource.camera,
                                     imageQuality: 70,
                                   );
-                                  if (img != null)
+                                  if (img != null) {
                                     setSheetState(() => issuePhoto = img);
+                                  }
                                 },
                               ),
                               ListTile(
@@ -5317,8 +6184,9 @@ void showServiceRequestSheet(BuildContext context, Map<String, dynamic> trip) {
                                     source: ImageSource.gallery,
                                     imageQuality: 70,
                                   );
-                                  if (img != null)
+                                  if (img != null) {
                                     setSheetState(() => issuePhoto = img);
+                                  }
                                 },
                               ),
                             ],
@@ -5584,8 +6452,9 @@ void showPODUploadSheet(BuildContext context, Map<String, dynamic> trip) {
                                     source: ImageSource.camera,
                                     imageQuality: 80,
                                   );
-                                  if (img != null)
+                                  if (img != null) {
                                     setSheetState(() => podPhoto = img);
+                                  }
                                 },
                               ),
                               ListTile(
@@ -5597,8 +6466,9 @@ void showPODUploadSheet(BuildContext context, Map<String, dynamic> trip) {
                                     source: ImageSource.gallery,
                                     imageQuality: 80,
                                   );
-                                  if (img != null)
+                                  if (img != null) {
                                     setSheetState(() => podPhoto = img);
+                                  }
                                 },
                               ),
                             ],
