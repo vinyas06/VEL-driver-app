@@ -4157,11 +4157,15 @@ class _EarningsScreenState extends State<EarningsScreen> {
     var totalDeductions = approvedDeductions + pendingDeductions;
 
     // 3. Compute earnings parameters
-    final salaryType = widget.profile?['salaryType'] ?? 'fixed';
+    final salaryBreakdown = _financeSummary?['salaryBreakdown'];
+    final breakdown = salaryBreakdown is Map ? salaryBreakdown : const {};
+    final salaryType = breakdown['salaryType'] ?? widget.profile?['salaryType'] ?? 'fixed';
     var fixedSalary = salaryType == 'commission'
         ? 0.0
         : (double.tryParse(widget.profile?['salary']?.toString() ?? '') ?? 0.0);
-    var commissionRate = salaryType == 'fixed'
+    var commissionRate = breakdown.isNotEmpty
+        ? parseMoney(breakdown['commissionRate'])
+        : salaryType == 'fixed'
         ? 0.0
         : (double.tryParse(
                 widget.profile?['commissionRate']?.toString() ?? '',
@@ -4176,9 +4180,7 @@ class _EarningsScreenState extends State<EarningsScreen> {
     var commissionEarned = totalFreightAmount * (commissionRate / 100);
     var grossEarnings = fixedSalary + commissionEarned;
     var netPayable = grossEarnings - totalDeductions;
-    final salaryBreakdown = _financeSummary?['salaryBreakdown'];
     if (_financeSummary != null) {
-      final breakdown = salaryBreakdown is Map ? salaryBreakdown : const {};
       fixedSalary = parseMoney(breakdown['fixedSalary']);
       commissionEarned = parseMoney(breakdown['commissionEarned']);
       grossEarnings = parseMoney(_financeSummary!['grossEarnings']);
@@ -4188,6 +4190,20 @@ class _EarningsScreenState extends State<EarningsScreen> {
           parseMoney(_financeSummary!['advanceRecovery']);
       netPayable = parseMoney(_financeSummary!['finalBalance']);
     }
+    final commissionDetails = (_financeSummary?['commissionRuleDetails'] as List? ?? const [])
+        .whereType<Map>()
+        .map((item) => Map<String, dynamic>.from(item))
+        .toList();
+    final commissionByTrip = <String, Map<String, dynamic>>{};
+    for (final detail in commissionDetails) {
+      for (final key in [detail['bookingId'], detail['trackingId']]) {
+        final normalized = key?.toString() ?? '';
+        if (normalized.isNotEmpty) commissionByTrip[normalized] = detail;
+      }
+    }
+    final usesCustomCommissionRules = commissionDetails.any(
+      (detail) => detail['ruleId'] != null,
+    );
 
     return Scaffold(
       appBar: AppBar(
@@ -4293,7 +4309,9 @@ class _EarningsScreenState extends State<EarningsScreen> {
                 ),
                 _buildBreakdownGrid(
                   'Commission Rate',
-                  '${commissionRate.toStringAsFixed(0)}%',
+                  usesCustomCommissionRules
+                      ? 'Rule based'
+                      : '${commissionRate.toStringAsFixed(0)}%',
                 ),
                 _buildBreakdownGrid(
                   'Commission Earned',
@@ -4423,7 +4441,11 @@ class _EarningsScreenState extends State<EarningsScreen> {
                       final freight =
                           double.tryParse(trip['freight']?.toString() ?? '') ??
                           0.0;
-                      final tripComm = freight * (commissionRate / 100);
+                      final ruleDetail = commissionByTrip[trip['id']?.toString()] ??
+                          commissionByTrip[trip['trackingId']?.toString()];
+                      final tripComm = ruleDetail == null
+                          ? freight * (commissionRate / 100)
+                          : parseMoney(ruleDetail['earning']);
 
                       return Container(
                         margin: const EdgeInsets.only(bottom: 10),
@@ -4446,7 +4468,8 @@ class _EarningsScreenState extends State<EarningsScreen> {
                                   ),
                                 ),
                                 Text(
-                                  '${trip['loadingDate']} | ${trip['from']} to ${trip['to']}',
+                                  '${trip['loadingDate']} | ${trip['from']} to ${trip['to']}'
+                                  '${ruleDetail == null ? '' : ' | ${ruleDetail['ruleName']}'}',
                                   style: const TextStyle(
                                     fontSize: 10,
                                     color: Colors.grey,
